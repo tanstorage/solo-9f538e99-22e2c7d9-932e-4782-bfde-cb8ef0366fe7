@@ -54,13 +54,16 @@
 ├── sample/
 │   ├── endpoint.py          # 样例 Announce 发送端（running/paused/holding/dropping + 换主 + 旧报文注入）
 │   └── simulator.py         # 样例控制 FastAPI + CLI（--link A|B 或 --both）
-├── tests/                   # 16 个 unittest（线格式/序号/tracker 防护/窗口引擎/样例端延迟旧报）
+├── tests/                   # 22 个 unittest（线格式/序号/tracker 防护/窗口引擎/纪元搜索完备性/样例端延迟旧报）
 ├── scripts/
 │   ├── self_test.py         # 端到端自测：真实拉起进程 + 45 项断言（换主/旧报文晚到/暂扣/暂停…）
+│   ├── timing_scenarios.py  # 时序专项：真实 UDP 注入 T1 受理前/T2 轮询间达标/T3 截止后才达标/T4 auto 回退（27 项）
 │   ├── demo.sh              # 对着 Compose/本地栈的命令行演示流程
 │   └── run_local.sh         # 无 Docker 时一键本地启动（自动选用 .venv）
 ├── docs/
 │   ├── selftest-transcript.txt   # 最近一次 45/0 自测完整输出
+│   ├── timing-fix-transcript.txt # 时序专项修复后 27/0 完整输出
+│   ├── timing-ab-baseline.txt    # 同一时序脚本对修复前 HEAD 代码的 A/B 记录（15/27）
 │   └── demo-verdict-summary.txt  # demo.sh 关键裁决摘录
 ├── Dockerfile
 ├── docker-compose.yml
@@ -138,10 +141,10 @@ DEMO_CONTROL_A_BASE=http://127.0.0.1:8081 DEMO_CONTROL_B_BASE=http://127.0.0.1:8
 |---|---|
 | `stable_duration_s`（必填，>0，≤120） | 稳定观察时长 D：要求存在连续 D 秒窗口，窗内全部闸门通过 |
 | `wait_timeout_s`（必填，>0，≤300） | 等待时限 W：最多为凑出合格窗口等待多久；fresh 模式要求 W≥D |
-| `mode` | `auto`（默认）：先用服务启动以来已采集且延续至今的最近 D 秒窗口即时判定，不满足再从本次请求起观察；`collected`：只评估历史窗口立即返回；`fresh`：只使用本次请求之后的证据，在 W 内轮询等待 |
+| `mode` | `auto`（默认）：先用服务启动以来已采集且延续至今的最近 D 秒窗口即时判定；不满足再以**请求受理时刻 t0** 为纪元起点，按 fresh 规则在 W 内回溯观察；`collected`：只评估历史窗口立即返回；`fresh`：只使用受理后、`deadline=t0+W` 前到达的新序号证据，在 W 内轮询搜索 |
 | `validity_s` | 本次验收临时 TTL（秒）；留空用 `ANNOUNCE_VALIDITY_S` 或 `PUT /api/settings` 的运行时值（默认 3s） |
 | `expected_domain` | 可选，要求两路共同所在域；不填只要求两路彼此同域 |
-| `poll_interval_s` | 等待轮询间隔，默认 0.2s |
+| `poll_interval_s` | 等待轮询间隔，默认 0.2s（0.05–2.0）；每轮都在纪元内回溯搜索全部候选窗，达标当轮即可返回，也可能在下一轮命中 |
 
 ### 裁决状态
 
@@ -178,6 +181,39 @@ DEMO_CONTROL_A_BASE=http://127.0.0.1:8081 DEMO_CONTROL_B_BASE=http://127.0.0.1:8
 只有 A、B 两路 G1–G4 与跨路同域全部通过，才比较 GM。换主后滑动窗口会自然滚过变更点，
 因此只要换主后重新积累满 D 秒不变窗口，验收仍可在 W 内成功（这正是自测 S3 的情形）。
 
+### fresh 纪元与“合格窗口回溯”（2026-12-07 修复）
+
+早期 fresh 轮询只在每个检查时刻评估唯一的尾窗 `[now-D, now]`。若一个完整 D 窗在两次
+轮询之间刚好成立、随后两路断流（或又换主），下一轮尾窗可能已因覆盖耗尽/锚点过期而失败，
+把“曾经合格”的验收误报成超时；尾窗锚点还可能借用受理前的通告。现规则：
+
+1. **纪元硬边界**：fresh（含 auto 历史快检未通过后的观察）只采用 `t0=请求受理时刻` 之后、
+   `deadline=t0+W` 之前被接受的新序号 Announce；受理前证据一律不进评估（不能当锚点）。
+   轮询睡眠/调度即使拖过截止，搜索上界也硬钉在 `deadline`，不使用截止后证据，
+   因此“截止后才达标”仍判 `TIMEOUT`。
+2. **任意一个完整窗即可**：每个轮询轮次（以及截止终检）都在纪元内枚举长度恰为 D 的
+   候选窗——候选起点由事件临界时刻导出（事件时刻 `e`、`e-D`、覆盖边界 `e+V`、
+   `e+V-D`，加纪元边界 `t0` 与最新尾窗 `upper-D`；截止终检另加 0.1s 密网格兜底），
+   候选集对闸门语义完备（`tests/test_window_search.py` 用 40 组随机时间线与密网格
+   暴力扫描对拍）。取第一个两路全闸门 + 跨域同域通过的窗口裁决。
+3. **窗口可早于回报**：命中的判定窗是历史窗，即使回报构建前已经断流、TTL 过期或
+   某路再次换主，结论仍按该窗给出（报告 `judgment_window` 含窗起止墙钟/单调钟、
+   相对受理的偏移、候选数与命中序号；`observation` 即该判定窗的逐路评估）。
+4. **无合格窗就说缺口**：超时报告新增 `window_search`（纪元规则、候选数、密网格标记、
+   最接近候选的阻断码与偏移、`era_evidence` 两路纪元内序号/域/GM 轨迹/最大间隔），
+   `last_window` 改为纪元内最接近合格的候选窗（不再是截止后随意时刻的尾窗），
+   并在 `reasons` 首条汇总候选检查数与阻断原因。
+5. `poll_interval_s` 仍是轮询节奏：每轮都做回溯搜索，达标当轮即可返回；粗轮询下
+   “轮询间达标”会在下一轮被历史扫描命中，不再漏判。
+
+专项自测 `scripts/timing_scenarios.py`（真实子进程 + 真实 UDP 注入，27 项断言）固定了
+三个点名时序：T1 受理前通告不得计入（旧代码误判 `PASS_SHARED_MASTER`，新代码
+`TIMEOUT`）、T2 轮询间达标后断流（旧代码等满 5s 超时，新代码 ~2.0s 回溯 PASS）、
+T3 截止后才达标（新旧均 `TIMEOUT` 且 T3 后 collected 快检 PASS 反证链路健康），
+另含 T4 auto 历史快检失败后的纪元回退。完整记录见
+`docs/timing-fix-transcript.txt`（修复后 27/0）与 `docs/timing-ab-baseline.txt`
+（同一脚本对 git HEAD 旧代码：15/27，12 项失败正是上述缺陷）。
+
 ## 6. 样例端控制（在 /docs 里直接演示）
 
 通过验收 API 的代理路由（Compose 已配好上游地址）：
@@ -211,15 +247,37 @@ curl localhost:8000/api/demo/A/state
 ```bash
 bash scripts/demo.sh http://localhost:8000   # 对着 Compose 栈走完整剧情
 .venv/bin/python scripts/self_test.py        # 自动拉起 API+样例进程并跑 45 项断言
+.venv/bin/python scripts/timing_scenarios.py # 时序修复专项：T1/T2/T3/T4 共 27 项断言
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 `scripts/self_test.py` 会用临时高端口真实启动两个子进程（真实 UDP socket），
 覆盖：/docs 与 OpenAPI、两路实收解析、collected 秒回 SHARED、旧序号/重发拒绝计数、
 旧报文风暴下 TTL 到期且 latest 不被覆盖、hold/flush 与 drop、**验收途中换主→
-PASS_DIFFERENT 且报告带换主轨迹（实测 3.01s）**、**换主后稳定时长不足→4.00s 准时
+PASS_DIFFERENT 且报告带换主轨迹（实测 3.2s）**、**换主后稳定时长不足→4.00s 准时
 TIMEOUT 并点名主钟变化**、暂停一路→6.0s TIMEOUT 并点名 B 的有效期断档、恢复后回归 SHARED。
 最近一次运行结果：**45 通过 / 0 失败**，完整输出见 `docs/selftest-transcript.txt`。
+
+`scripts/timing_scenarios.py` 不依赖样例进程，由脚本直接构造标准 Announce 经真实 UDP
+按精确时间线注入，专项验证本次修复的四个时序（结果 `timing-fix-result.json`）：
+
+- **T1 受理前通告**：请求前灌 8 条/路后静默，fresh(D=1,W=1) 必须 `TIMEOUT` 且
+  `last_window` 两路均 `no_announce_evidence`；修复前同一脚本在旧代码上误判
+  `PASS_SHARED_MASTER`（elapsed=1.0s）。
+- **T2 轮询间达标后断流**：D=1、V=0.5、`poll_interval_s=1.0`、W=5，6 个周期点/路在
+  受理后 0.10–1.35s 发完即停；修复后在第 2 个轮询周期（elapsed≈2.0s）回溯命中
+  判定窗 `[受理+0.097, 受理+1.097]` 并返回 `PASS_SHARED_MASTER`，回报时该路在请求
+  TTL 下已 `valid_now=false`、回报后计数冻结为 6；旧代码只看尾窗，等满 5.0s 报
+  `TIMEOUT`（锚点过期/末端耗尽 2.15s/3.15s）。
+- **T3 截止后才达标**：首条通告在受理后 1.2s，D=1 的窗约 2.2s 才完整（W=2）；
+  修复后 `TIMEOUT`（elapsed≈2.0s，21 个候选窗全不过，最接近窗末端恰为 deadline），
+  随后 `mode=collected` 立即 `PASS_SHARED_MASTER`，证明链路本身健康、超时纯为时限封顶。
+- **T4 auto 回退**：陈旧历史使 auto 历史快检失败后，从受理时刻起按同一纪元规则观察，
+  约 2.0s 返回 `PASS_SHARED_MASTER`、`evidence_source=fresh`。
+
+修复后记录：**27 通过 / 0 失败**（`docs/timing-fix-transcript.txt`）；同一脚本对
+git HEAD 修复前代码的 A/B 记录为 **15 通过 / 12 失败**（`docs/timing-ab-baseline.txt`），
+12 项失败全部对应本次修复的语义或新增报告字段。
 
 ## 8. 配置项（环境变量）
 

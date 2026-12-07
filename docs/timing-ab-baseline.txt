@@ -1,0 +1,50 @@
+==============================================================================
+PTP 验收时序修复专项自测（受理前通告 / 轮询间达标 / 截止后才达标 / auto 回退）
+ROOT=/tmp/ptp-old-baseline API=http://127.0.0.1:18200 UDP A=13401 B=13402
+==============================================================================
+
+[T1] 受理前通告不得计入 fresh：先灌 8 条/路历史，静默后再发 fresh 请求 ...
+  ✅ PASS  T1 API 就绪（/health 200）
+  ✅ PASS  T1 受理前两路确有 ≥8 条新序号证据（服务端已采集） — A=8 B=8
+  T1 响应 http=200 status=PASS_SHARED_MASTER elapsed=1.0 client_wall=1.01 reasons=None
+  ❌ FAIL  T1-1 受理后无新通告 -> TIMEOUT_INSUFFICIENT_EVIDENCE（而非用受理前证据误判 PASS） — http=200 status=PASS_SHARED_MASTER
+  ✅ PASS  T1-2 按原时限 W=1s 返回（elapsed 0.85~2.0） — elapsed=1.0 wall=1.01
+  ❌ FAIL  T1-3 截止窗评估只含受理后证据：两路均 no_announce_evidence — A=[] B=[]
+  ❌ FAIL  T1-4 报告带 window_search 纪元扫描结论且未找到合格窗 — 缺少 window_search（旧代码）
+  ❌ FAIL  T1-5 窗口墙钟字段为真实 UTC 时间（非 1970） — window_start_wall=
+
+[T2] 轮询间达成完整 D 窗后断流（粗轮询 + 紧 TTL）：新扫描必须回溯判定 PASS ...
+  ✅ PASS  T2 API 就绪（/health 200）
+  T2 响应 http=200 status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=5.001 judgment=null
+  ❌ FAIL  T2-1 存在历史合格窗 -> PASS_SHARED_MASTER（即使检查时已断流/即将过期） — http=200 status=TIMEOUT_INSUFFICIENT_EVIDENCE reasons=['[A] 链路 A 连续性中断：锚点通告在观察窗起点前已超过有效期（2.155s）', '[A] 链路 A 连续性中断：观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态（3.155s）', '[B] 链路 B 连续性中断：锚点通告在观察窗起点前已超过有效期（2.155s）', '[B] 链路 B 连续性中断：观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态（3.155s）']
+  ❌ FAIL  T2-2 证据来源 fresh（纪元扫描） — source=None
+  ❌ FAIL  T2-3 在第 2 个轮询周期附近即命中（1.4~4.5s，而非等满 W=5） — elapsed=5.001
+  ❌ FAIL  T2-4 判定窗是早于回报的历史窗（窗末 < 用时 - 0.25s，且窗首不早于受理） — window_start=-999.000 window_end=-999.000 elapsed=5.001
+  ❌ FAIL  T2-5 判定窗本身两路闸门全过、同域 0、双 GM 均为 ...66:01 — {"domains": null, "gms": null, "a_ok": null}
+  ✅ PASS  T2-6 回报快照中 A 在请求 TTL=0.5s 下已 validity 过期（断流后仍按历史窗判定） — valid_now=False age=3.655
+  ✅ PASS  T2-7 断流属实：回报后两路 fresh_accepted 均冻结为 6（无新增） — A=6 B=6 ageA=4.662
+
+[T3] 合格窗截止后才完整：deadline 必须封顶 -> TIMEOUT；之后历史快检可 PASS ...
+  ✅ PASS  T3 API 就绪（/health 200）
+  T3 响应 http=200 status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=2.0 wall=2.01 reasons=['[A] 链路 A 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.198s）', '[B] 链路 B 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.198s）']
+  ✅ PASS  T3-1 截止前无合格窗 -> TIMEOUT_INSUFFICIENT_EVIDENCE — http=200 status=TIMEOUT_INSUFFICIENT_EVIDENCE
+  ✅ PASS  T3-2 用时按原时限 W=2s（≤2.9s，未被拖长） — elapsed=2.0 wall=2.01
+  ❌ FAIL  T3-3 纪元扫描明确未找到合格窗且评估了候选 — {}
+  ❌ FAIL  T3-4 最接近候选窗的末端不超过 deadline（≤W+0.1s），未混用截止后证据 — best window_end_elapsed=999.000
+  ✅ PASS  T3-5 超时报告给出结构化缺口原因（diagnostics 非空） — [{"code": "no_anchor_at_window_start", "path": "A", "message": "链路 A 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.198s）", "gap": {"code": "no_anchor_at_window_start", "start_mono": 275139.605137847, "end_mono": 275139.802803081, "duration_s": 0.198, "message": "观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据"}}, {"code": "no_anchor_at_window_start", "path": "B", "message": "链路 B 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.198s）", 
+  T3- followup collected http=200 status=PASS_SHARED_MASTER source=collected elapsed=0.0
+  ✅ PASS  T3-6 截止后形成的稳定窗可被 collected 历史快检判为 PASS（证明 T3 是时限封顶而非链路故障） — http=200 status=PASS_SHARED_MASTER reasons=None
+
+[T4] auto 历史快检失败（陈旧历史）-> 从受理时刻起按纪元规则观察并 PASS ...
+  ✅ PASS  T4 API 就绪（/health 200）
+  T4 响应 http=200 status=PASS_SHARED_MASTER source=fresh elapsed=2.002 q_base_align=4.00
+  ✅ PASS  T4-1 auto 历史快检未通过后转入纪元观察 -> PASS_SHARED_MASTER — http=200 status=PASS_SHARED_MASTER reasons=None
+  ✅ PASS  T4-2 命中证据来源标记为 fresh（而非误用陈旧 collected） — source=fresh
+  ❌ FAIL  T4-3 判定窗位于本次受理之后（window_start_elapsed >= -0.05）且为历史窗 — start=-999.000 end=0.000 elapsed=2.002
+  ✅ PASS  T4-4 判定窗双路同域同主钟且闸门全过 — {"A": "00:11:22:33:44:55:66:01", "B": "00:11:22:33:44:55:66:01"}
+
+==============================================================================
+时序专项结果：15 通过 / 12 失败
+机器可读结果：/tmp/ptp-old-baseline/timing-fix-result.json
+进程日志：/tmp/ptp-timing-logs/timing-api-*.log
+==============================================================================

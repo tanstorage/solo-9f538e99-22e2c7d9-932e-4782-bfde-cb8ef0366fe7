@@ -1,11 +1,42 @@
-    "status": "ok",
-    "status": "PASS_SHARED_MASTER",
-    "shared_grandmaster": true,
-    "evidence_source": "collected",
-    "elapsed_s": 0.0,
-        "shared_grandmaster": true,
-    "status": "PASS_DIFFERENT_MASTERS",
-    "shared_grandmaster": false,
-    "evidence_source": "fresh",
-    "elapsed_s": 5.007,
-        "shared_grandmaster": false,
+demo.sh 关键裁决摘录（2026-12-07 时序修复后，本地等价 Compose 栈：
+scripts/run_local.sh 启动 API :8000（UDP 32001/32002）+ sample.simulator --both
+控制面 :8081、固定 UDP 源端口 32101/32102、周期 1.0s、domain 0；
+`bash scripts/demo.sh http://127.0.0.1:8000`，demo rc=0）
+
+步骤4  auto D=5/W=20（初始同主，服务已采集历史证据，历史快检命中）:
+  "status": "PASS_SHARED_MASTER", "shared_grandmaster": true,
+  "evidence_source": "collected", "elapsed_s": 0.0,
+  judgment_window: window_start_elapsed_since_accept_s=-5.0
+                  window_end_elapsed_since_accept_s=0.0   （最近 5s 历史窗）
+  observation.domains = {"A": 0, "B": 0}
+  observation.grandmasters = {"A": "00:11:22:33:44:55:66:01",
+                             "B": "00:11:22:33:44:55:66:01"}
+
+步骤6  POST /api/demo/A/grandmaster -> 00:11:22:33:44:55:66:09（下一条立即生效）
+步骤7  再次验收 fresh D=5/W=20（poll 默认 0.2）:
+  "status": "PASS_DIFFERENT_MASTERS", "shared_grandmaster": false,
+  "evidence_source": "fresh", "elapsed_s": 6.012
+  judgment_window:
+    window_start_wall = 2026-12-07T04:15:32.135+00:00
+    window_end_wall   = 2026-12-07T04:15:37.135+00:00
+    window_start_elapsed_since_accept_s = 0.971   # 换主后的首条受理后通告作锚点
+    window_end_elapsed_since_accept_s   = 5.971   # 完整 D=5 窗全部位于受理之后
+    candidates_evaluated = 5
+  observation.domains = {"A": 0, "B": 0}        # 跨路同域
+  observation.grandmasters = {"A": "00:11:22:33:44:55:66:09",
+                             "B": "00:11:22:33:44:55:66:01"}
+  说明：换主控制发生在本次请求之前（步骤6），其立即触发的新主钟通告属于受理前证据，
+  新纪元规则不允许它作锚点；判定窗从受理后第一条新 GM 通告（≈+0.97s，1s 周期）
+  起算满 5s，故用时 6.012s（旧尾窗实现借用受理前锚点时为 5.007s）。
+
+步骤8  A 换回 ...66:01；步骤9 暂停 B 3s 后自动恢复（演示超时原因与恢复）。
+
+另：scripts/demo_timing_fix.sh 在同一 :8000 栈上复现“轮询间达标后断流”：
+  D=2 W=12 poll_interval_s=2.0 validity_s=2.0；受理后 3.6s 暂停 A/B；
+  验收 elapsed_s=4.001 返回 PASS_SHARED_MASTER，
+  judgment_window=[受理+0.48s, 受理+2.48s]（窗末早于暂停时刻与回报时刻），
+  candidates_evaluated=4, candidate_index=3；详见 docs/demo-timing-fix-summary.txt。
+
+时序专项（真实 UDP 注入、精确时间线）：docs/timing-fix-transcript.txt 27/0；
+修复前 HEAD 代码 A/B：docs/timing-ab-baseline.txt 15/27（T1 受理前误判 PASS、
+T2 历史窗漏判等满 5s 超时）。

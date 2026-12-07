@@ -33,9 +33,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import __version__
 from .engine import (
+    WindowSearchResult,
+    era_evidence_summary,
     evaluate_window,
     new_session_id,
     now_wall,
+    search_qualifying_window,
 )
 from .receiver import UDPReceiver
 from .schemas import (
@@ -83,6 +86,45 @@ def _diagnostics(outcome_dict: Optional[dict[str, Any]]) -> list[dict[str, Any]]
     return diag
 
 
+def _judgment_window_payload(
+    outcome,
+    *,
+    evidence_source: str,
+    t0_mono: float,
+    deadline_mono: Optional[float] = None,
+    search: Optional[WindowSearchResult] = None,
+    poll_interval_s: Optional[float] = None,
+) -> dict[str, Any]:
+    """构造报告顶层的“判定窗口”摘要（窗口时刻 + 相对受理时刻的偏移）。"""
+    payload: dict[str, Any] = {
+        "window_start_wall": outcome.w0_wall,
+        "window_end_wall": outcome.w1_wall,
+        "window_duration_s": round(outcome.duration_s, 3),
+        "window_start_elapsed_since_accept_s": round(outcome.w0_mono - t0_mono, 3),
+        "window_end_elapsed_since_accept_s": round(outcome.w1_mono - t0_mono, 3),
+        "evidence_source": evidence_source,
+        "selection_rule": (
+            "在请求受理时刻 t0 至等待时限 deadline=t0+wait_timeout_s 的纪元内，"
+            "仅用该区间收到的新序号 Announce，枚举长度等于 stable_duration_s 的"
+            "全部候选窗口（事件临界时刻导出），取第一个两路同域/持续有效/各自主钟"
+            "不变且跨路同域的窗口；该窗口可以早于回报时刻，回报前断流或换主不推翻结论。"
+        ),
+    }
+    if deadline_mono is not None:
+        payload["deadline_elapsed_since_accept_s"] = round(deadline_mono - t0_mono, 3)
+    if poll_interval_s is not None:
+        payload["poll_interval_s"] = poll_interval_s
+    if search is not None:
+        payload.update({
+            "candidates_evaluated": search.candidates_tried,
+            "candidate_index": search.candidate_index,
+            "scan_upper_elapsed_since_accept_s": round(search.upper_mono - t0_mono, 3),
+            "grid_sweep_executed": search.grid_sweep_executed,
+            "grid_hit": search.grid_fallback_used,
+        })
+    return payload
+
+
 def _build_success(
     *,
     session_id: str,
@@ -93,6 +135,8 @@ def _build_success(
     outcome,
     hub: Hub,
     t0_mono: float,
+    deadline_mono: Optional[float] = None,
+    search: Optional[WindowSearchResult] = None,
 ) -> dict[str, Any]:
     shared = outcome.shared
     status = "PASS_SHARED_MASTER" if shared else "PASS_DIFFERENT_MASTERS"
@@ -100,6 +144,12 @@ def _build_success(
     gm_b = outcome.gm_b
     if shared:
         conclusion = (
+            f"两路在 {req.stable_duration_s:g}s 判定窗内同域(domain={outcome.domain_a})、"
+            f"通告持续有效且各自主钟未变，grandmasterIdentity 均为 {gm_a}，"
+            f"判定两路链路共用同一台主钟。"
+            f"判定窗为受理后纪元内回溯命中的完整稳定窗（窗末相对受理 "
+            f"{outcome.w1_mono - t0_mono:.2f}s），即使回报前已断流或再次换主，结论仍以该窗为准。"
+            if evidence_source == "fresh" else
             f"两路在 {req.stable_duration_s:g}s 观察窗内同域(domain={outcome.domain_a})、"
             f"通告持续有效且各自主钟未变，grandmasterIdentity 均为 {gm_a}，"
             f"判定两路链路共用同一台主钟。"
@@ -122,6 +172,11 @@ def _build_success(
         "elapsed_s": round(elapsed_s, 3),
         "request": req.model_dump(),
         "validity_s_used": validity_s,
+        "judgment_window": _judgment_window_payload(
+            outcome, evidence_source=evidence_source, t0_mono=t0_mono,
+            deadline_mono=deadline_mono, search=search,
+            poll_interval_s=req.poll_interval_s if evidence_source == "fresh" else None,
+        ),
         "observation": outcome.to_dict(),
         "session_transitions": _transitions_since(hub, t0_mono),
         "links": {
@@ -129,9 +184,10 @@ def _build_success(
             for pid in ("A", "B")
         },
         "evidence_note": (
+            "judgment_window 为本次裁决实际采用的窗口（含相对受理时刻的起止偏移与候选数）；"
+            "observation 为该判定窗的逐路 G1-G4 评估与 GM 轨迹；"
             "links.*.recent_evidence 为被接受的新序号 Announce 证据；"
-            "recent_ignored 记录被拒绝的同源重发/旧序号；"
-            "observation.paths.*.grandmaster_sequence 给出窗内主钟轨迹。"
+            "recent_ignored 记录被拒绝的同源重发/旧序号。"
         ),
     }
 
@@ -144,9 +200,11 @@ def _build_insufficient(
     elapsed_s: float,
     hub: Hub,
     t0_mono: float,
+    deadline_mono: float,
     final_outcome: Optional[Any],
     collected_outcome: Optional[Any],
     wait_was_too_short: bool,
+    search: Optional[WindowSearchResult] = None,
 ) -> dict[str, Any]:
     now_mono = time.monotonic()
     final_dict = final_outcome.to_dict() if final_outcome is not None else None
@@ -158,18 +216,62 @@ def _build_insufficient(
             f"等待时限 {req.wait_timeout_s:g}s 小于稳定观察时长 {req.stable_duration_s:g}s，"
             "fresh 观察窗在时限内不可能完整覆盖请求之后的证据",
         )
+
+    # 纪元扫描结论：在 [受理, deadline] 内枚举了多少候选窗、最接近的窗口被什么挡住
+    window_search: dict[str, Any] = {
+        "observation_era": {
+            "acceptance_elapsed_s": 0.0,
+            "deadline_elapsed_s": round(deadline_mono - t0_mono, 3),
+            "wait_timeout_s": req.wait_timeout_s,
+            "stable_duration_s": req.stable_duration_s,
+            "poll_interval_s": req.poll_interval_s,
+            "rule": (
+                "仅采用请求受理后、等待时限内收到的新序号 Announce；"
+                "轮询/回报时刻拖过截止也以 deadline=t0+W 为硬上界，不使用截止后证据"
+            ),
+        },
+        "qualifying_window_found": False,
+        "candidates_evaluated": search.candidates_tried if search is not None else 0,
+        "grid_sweep_executed": bool(search and search.grid_sweep_executed),
+        "grid_hit": bool(search and search.grid_fallback_used),
+        "best_candidate": search.best_candidate_dict(t0_mono) if search is not None else None,
+        "era_evidence": era_evidence_summary(hub, t0_mono, deadline_mono),
+    }
+    if search is not None and search.candidates_tried > 0:
+        best = window_search["best_candidate"] or {}
+        reasons.insert(
+            0 if not wait_was_too_short else 1,
+            (
+                f"时限 W={req.wait_timeout_s:g}s（硬截止于受理后 {req.wait_timeout_s:g}s）内，"
+                f"共回溯检查 {search.candidates_tried} 个长度 D={req.stable_duration_s:g}s 的候选窗口，"
+                "没有任何一个窗口同时通过两路同域、持续有效、各自主钟不变的闸门；"
+                f"最接近的候选窗位于受理后 "
+                f"{best.get('window_start_elapsed_s')}s~{best.get('window_end_elapsed_s')}s，"
+                f"阻断原因：{('、'.join(best.get('blocker_codes', [])) or '见下')}"
+            ),
+        )
     if not reasons:
         reasons.append("等待时限内未凑出满足全部闸门的稳定观察窗（两路证据不足）")
 
     hints: list[str] = []
     for pid in ("A", "B"):
         snap = hub.get(pid).snapshot(now_mono, validity_s)
+        era = window_search["era_evidence"].get(pid, {})
         if snap["counters"]["fresh_accepted"] == 0:
             hints.append(f"链路 {pid}：从未收到可解析的 PTPv2 Announce，检查 UDP 端口/样例端是否在发")
+        elif search is not None and era.get("accepted_new_sequence_count", 0) == 0:
+            hints.append(
+                f"链路 {pid}：受理后、时限内没有任何新序号 Announce"
+                f"（服务端虽有受理前历史 {snap['counters']['fresh_accepted']} 条，但 fresh 规则不计入），"
+                "检查请求发出后样例端是否在发、UDP 是否可达"
+            )
         elif not snap["valid_now"]:
             hints.append(
                 f"链路 {pid}：最近 {snap['age_since_fresh_announce']}s 没有新序号通告"
-                f"（有效期 {validity_s:g}s），样例端可能处于 paused/holding/dropping 或网络断流"
+                f"（本次有效期 {validity_s:g}s），样例端可能处于 paused/holding/dropping 或网络断流；"
+                f"纪元内首条通告在受理后 {era.get('first_announce_elapsed_s')}s、"
+                f"末条在 {era.get('last_announce_elapsed_s')}s、"
+                f"最大相邻间隔 {era.get('max_inter_announce_gap_s')}s"
             )
         if snap["counters"]["old_sequence"] or snap["counters"]["duplicate_sequence"]:
             hints.append(
@@ -191,7 +293,7 @@ def _build_insufficient(
         "shared_grandmaster": None,
         "conclusion": (
             "在等待时限内，两路未能同时满足“同域 + 整个观察窗持续有效 + 各自主钟未变”，"
-            "因此不能按 grandmasterIdentity 判定是否共用主钟；下列原因与证据说明不足所在。"
+            "因此不能按 grandmasterIdentity 判定是否共用主钟；下列窗口扫描结论、原因与两路证据说明缺口所在。"
         ),
         "generated_at": now_wall(),
         "elapsed_s": round(elapsed_s, 3),
@@ -200,6 +302,7 @@ def _build_insufficient(
         "reasons": reasons,
         "diagnostics": _diagnostics(final_dict),
         "last_window": final_dict,
+        "window_search": window_search,
         "collected_check": collected_outcome.to_dict() if collected_outcome is not None else None,
         "session_transitions": _transitions_since(hub, t0_mono),
         "links": {
@@ -353,18 +456,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         session_id = new_session_id()
         t0 = time.monotonic()
 
-        def sliding(now_mono: float):
-            w1 = now_mono
-            w0 = w1 - body.stable_duration_s
-            outcome = evaluate_window(
-                hub, w0, w1, body.stable_duration_s, validity, body.expected_domain
-            )
-            era_ready = w0 >= t0 - 1e-6
-            return outcome, era_ready, w0
-
+        # ---- 历史快检（auto/collected）：语义不变，评估服务启动以来最近 D 秒尾窗 ----
         collected_outcome = None
         if body.mode in ("auto", "collected"):
-            collected_outcome, _, _ = sliding(time.monotonic())
+            check_now = time.monotonic()
+            collected_outcome = evaluate_window(
+                hub, check_now - body.stable_duration_s, check_now,
+                body.stable_duration_s, validity, body.expected_domain,
+            )
             if collected_outcome.ok:
                 report = _build_success(
                     session_id=session_id, req=body, validity_s=validity,
@@ -378,6 +477,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 report = _build_insufficient(
                     session_id=session_id, req=body, validity_s=validity,
                     elapsed_s=time.monotonic() - t0, hub=hub, t0_mono=t0,
+                    deadline_mono=t0 + body.wait_timeout_s,
                     final_outcome=collected_outcome,
                     collected_outcome=collected_outcome,
                     wait_was_too_short=False,
@@ -388,25 +488,38 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 request.app.state.last_report = report
                 return report
 
-        # auto 未命中历史证据 -> 从本次请求起 fresh 观察；mode=fresh 直接进入
+        # ---- auto 历史快检未通过 / mode=fresh：以受理时刻 t0 为纪元的回溯观察 ----
         deadline = t0 + body.wait_timeout_s
-        last_outcome = None
         wait_too_short = body.wait_timeout_s < body.stable_duration_s - 1e-9
 
+        def _scan(upper_mono: float, *, grid: bool) -> WindowSearchResult:
+            return search_qualifying_window(
+                hub, t0=t0, upper=upper_mono,
+                stable_duration_s=body.stable_duration_s,
+                validity_s=validity,
+                expected_domain=body.expected_domain,
+                grid_fallback=grid,
+            )
+
+        # 轮询循环：每个检查轮次都在 [t0, min(now, deadline)] 内回溯搜索全部候选窗；
+        # 只要存在一个合格完整窗就按该窗返回（达标后当轮即可返回；poll_interval_s
+        # 仍决定检查节奏，也可能在下一轮才命中）。upper 永远不超过 deadline，
+        # 因此即使 asyncio 睡眠/调度拖过截止，也按原时限 W 判定。
         while True:
             now = time.monotonic()
             # 轮询时顺手记录有效期到期跃迁（时间戳接近真实到期时刻）
             for pid in ("A", "B"):
                 hub.get(pid).mark_expiry_if_due(now, validity)
-            if now - t0 >= body.stable_duration_s - 1e-6:
-                outcome, era_ready, _ = sliding(now)
-                last_outcome = outcome
-                if era_ready and outcome.ok:
+            upper = min(now, deadline)
+            if upper + 1e-6 >= t0 + body.stable_duration_s:
+                scan = _scan(upper, grid=False)
+                if scan.found and scan.outcome is not None:
                     report = _build_success(
                         session_id=session_id, req=body, validity_s=validity,
                         evidence_source="fresh",
                         elapsed_s=time.monotonic() - t0,
-                        outcome=outcome, hub=hub, t0_mono=t0,
+                        outcome=scan.outcome, hub=hub, t0_mono=t0,
+                        deadline_mono=deadline, search=scan,
                     )
                     request.app.state.last_report = report
                     return report
@@ -416,14 +529,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if sleep_for > 0:
                 await asyncio.sleep(sleep_for)
 
-        final_outcome, _, _ = sliding(time.monotonic())
+        # 截止终检：搜索上界硬钉在 deadline（临界候选 + 密网格兜底）。
+        # 此处若命中，说明合格窗在时限内已成立（只是最后一轮未及返回）；否则出超时报告。
+        final_scan = _scan(deadline, grid=True)
         elapsed = time.monotonic() - t0
+        if final_scan.found and final_scan.outcome is not None:
+            report = _build_success(
+                session_id=session_id, req=body, validity_s=validity,
+                evidence_source="fresh", elapsed_s=elapsed,
+                outcome=final_scan.outcome, hub=hub, t0_mono=t0,
+                deadline_mono=deadline, search=final_scan,
+            )
+            request.app.state.last_report = report
+            return report
+
         report = _build_insufficient(
             session_id=session_id, req=body, validity_s=validity,
-            elapsed_s=elapsed, hub=hub, t0_mono=t0,
-            final_outcome=final_outcome,
+            elapsed_s=elapsed, hub=hub, t0_mono=t0, deadline_mono=deadline,
+            final_outcome=final_scan.best_outcome,
             collected_outcome=collected_outcome,
             wait_was_too_short=wait_too_short,
+            search=final_scan,
         )
         request.app.state.last_report = report
         return report

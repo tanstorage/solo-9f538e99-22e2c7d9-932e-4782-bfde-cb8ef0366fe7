@@ -1,0 +1,15 @@
+== 目标 API：http://127.0.0.1:8000 ==
+health: ok receivers: {'A': True, 'B': True}
+== 复位：两路 running + 共用主钟 ...
+== 发起 fresh 验收（D=2 W=12 poll=2.0 validity=2.0），后台等待 ...
+== 等待完整 D 窗在轮询间隙形成（3.6s），随后暂停两路模拟断流 ...
+[04:17:10] 链路 A 已暂停（断流）
+[04:17:10] 链路 B 已暂停（断流）
+== 验收报告摘要（完整 JSON：/tmp/ptp-fix-demo-report.json）==
+status          : PASS_SHARED_MASTER | shared: True | source: fresh | elapsed_s: 4.001
+judgment_window : {"window_start_wall": "2026-12-07T04:17:07.565+00:00", "window_end_wall": "2026-12-07T04:17:09.565+00:00", "window_duration_s": 2.0, "window_start_elapsed_since_accept_s": 0.48, "window_end_elapsed_since_accept_s": 2.48, "candidates_evaluated": 4, "candidate_index": 3}
+window domains  : {'A': 0, 'B': 0}  grandmasters: {'A': '00:11:22:33:44:55:66:01', 'B': '00:11:22:33:44:55:66:01'}
+link A: latest_seq=148 gm=00:11:22:33:44:55:66:01 valid_now=True age=0.53s fresh_accepted=148
+link B: latest_seq=144 gm=00:11:22:33:44:55:66:01 valid_now=True age=0.519s fresh_accepted=144
+== 恢复两路发报 ...
+已恢复 A/B；可在 http://127.0.0.1:8000/docs 继续交互式操作。

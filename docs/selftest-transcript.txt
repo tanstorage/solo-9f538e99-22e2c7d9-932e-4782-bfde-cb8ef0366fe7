@@ -2,8 +2,8 @@
 PTP 双链路冗余验收 —— 端到端自测
 ROOT=/workspace  API=http://127.0.0.1:18000  UDP A=13201 B=13202  SAMPLE=http://127.0.0.1:18081
 ==============================================================================
-  ▶ 启动 api pid=832 日志 /tmp/ptp-selftest-logs/api.log
-  ▶ 启动 sample pid=833 日志 /tmp/ptp-selftest-logs/sample.log
+  ▶ 启动 api pid=994 日志 /tmp/ptp-selftest-logs/api.log
+  ▶ 启动 sample pid=995 日志 /tmp/ptp-selftest-logs/sample.log
 
 [0] 等待服务就绪 ...
   ✅ PASS  API /health 200 且两路 UDP 接收线程存活 — {"A": {"path": "A", "configured_bind": "127.0.0.1:13201", "bound": "127.0.0.1:13201", "thread_alive": true, "udp_datagrams_received": 0, "socket_errors": 0, "last_recv_wall": null}, "B": {"path": "B", "configured_bind": "127.0.0.1:13202", "bound": "127.0.0.1:13202", "thread_alive": true, "udp_datagrams_received": 0, "socket_errors": 0, "last_recv_wall": null}}
@@ -30,7 +30,7 @@ ROOT=/workspace  API=http://127.0.0.1:18000  UDP A=13201 B=13202  SAMPLE=http://
   [S2-TTL] validity=1s，暂停 A，旧序号风暴 ...
   ✅ PASS  S2f PUT /api/settings validity=1.0 — http=200
   ✅ PASS  S2g 代理暂停 A 成功 — http=200
-  ✅ PASS  S2h 旧报文风暴下 A 仍因有效期到期而 valid_now=false — valid=False age=2.7 ttl=1.0
+  ✅ PASS  S2h 旧报文风暴下 A 仍因有效期到期而 valid_now=false — valid=False age=2.568 ttl=1.0
   ✅ PASS  S2i 风暴期间 latest 序号停在暂停时刻（旧报文未覆盖） — seq_paused=11 latest=11
   ✅ PASS  S2j 风暴旧报文全部计入 old_sequence（≥6） — old_total=8
   ✅ PASS  S2k 跃迁记录含 validity_expired — ["validity_expired"]
@@ -46,18 +46,18 @@ ROOT=/workspace  API=http://127.0.0.1:18000  UDP A=13201 B=13202  SAMPLE=http://
 
 [S3] 发起 fresh 验收(D=2,W=12)，1s 后把 A 换成新主钟 ...
   ✅ PASS  S3a 换主控制成功 — http=200 gm=00:11:22:33:44:55:66:09
-  ✅ PASS  S3b 验收最终 PASS_DIFFERENT_MASTERS — status=PASS_DIFFERENT_MASTERS reasons=None elapsed=3.204
+  ✅ PASS  S3b 验收最终 PASS_DIFFERENT_MASTERS — status=PASS_DIFFERENT_MASTERS reasons=None elapsed=3.012
   ✅ PASS  S3c 结论 shared_grandmaster=false 且证据来源 fresh — shared=False source=fresh
   ✅ PASS  S3d 报告中 A=新GM、B=原GM，窗内 A 主钟轨迹含切换 — {"A": "00:11:22:33:44:55:66:09", "B": "00:11:22:33:44:55:66:01"}
-  ✅ PASS  S3e 报告 session_transitions 记录换主 old->new 与相对时刻 — [{"recv_wall": "2026-12-07T01:57:35.145+00:00", "kind": "grandmaster_changed", "path": "A", "old": "00:11:22:33:44:55:66:01", "new": "00:11:22:33:44:55:66:09", "detail": "链路 A grandmasterIdentity 由 00:11:22:33:44:55:66:01 变为 00:11:22:33:44:55:66:09", "elapsed_since_start_s": null, "elapsed_since_session_s": 1.01}]
-  ✅ PASS  S3f 换主后重新积累稳定窗，用时落在 [2.5, 12]s 合理区间 — elapsed=3.204s
+  ✅ PASS  S3e 报告 session_transitions 记录换主 old->new 与相对时刻 — [{"recv_wall": "2026-12-07T04:24:39.542+00:00", "kind": "grandmaster_changed", "path": "A", "old": "00:11:22:33:44:55:66:01", "new": "00:11:22:33:44:55:66:09", "detail": "链路 A grandmasterIdentity 由 00:11:22:33:44:55:66:01 变为 00:11:22:33:44:55:66:09", "elapsed_since_start_s": null, "elapsed_since_session_s": 1.009}]
+  ✅ PASS  S3f 换主后重新积累稳定窗，用时落在 [2.5, 12]s 合理区间 — elapsed=3.012s
 
 [S4] 换回 A 主钟并收敛后，D=4/W=4 验收途中换主 -> 必须超时并说明 ...
   ✅ PASS  S4a S4 途中换主成功 — http=200
-  ✅ PASS  S4b 超时返回 TIMEOUT_INSUFFICIENT_EVIDENCE — status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=4.0
-  ✅ PASS  S4c 超时原因明确点名主钟变化/稳定时长不足 — [A] 链路 A 观察期内 grandmasterIdentity 发生变化：['00:11:22:33:44:55:66:01', '00:11:22:33:44:55:66:07']
-  ✅ PASS  S4d 超时报告仍返回两路证据快照 — elapsed=4.0
-  ✅ PASS  S4e 用时接近等待时限（≥3.7s） — elapsed=4.0
+  ✅ PASS  S4b 超时返回 TIMEOUT_INSUFFICIENT_EVIDENCE — status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=4.001
+  ✅ PASS  S4c 超时原因明确点名主钟变化/稳定时长不足 — 时限 W=4s（硬截止于受理后 4s）内，共回溯检查 2 个长度 D=4s 的候选窗口，没有任何一个窗口同时通过两路同域、持续有效、各自主钟不变的闸门；最接近的候选窗位于受理后 -0.0s~4.0s，阻断原因：grandmaster_changed_in_window、no_anchor_at_window_start、no_anchor_at_window_start | [A] 链路 A 观察期内 grandmasterIdentity 发生变化：['00:11:22:33:44:55:66:01', '00:11:22:33:44:55:66:07'] | [A] 链路 A 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.293s） | [B] 链路 B 连续性中断：观察窗起点尚无已收到的通告，起点到首条通告之间无有效证据（0.121s）
+  ✅ PASS  S4d 超时报告仍返回两路证据快照 — elapsed=4.001
+  ✅ PASS  S4e 用时接近等待时限（≥3.7s） — elapsed=4.001
 
 [回归] A 换回共用主钟，等待收敛后 auto 验收应恢复 SHARED ...
   ✅ PASS  回归 恢复后验收 PASS_SHARED_MASTER — status=PASS_SHARED_MASTER source=collected reasons=None
@@ -65,8 +65,8 @@ ROOT=/workspace  API=http://127.0.0.1:18000  UDP A=13201 B=13202  SAMPLE=http://
 [S5] validity=1s，fresh(D=2,W=6) 开始 0.3s 后暂停 B，验证有效期断档超时解释 ...
   ✅ PASS  S5a 前置 validity=1.0 — http=200
   ✅ PASS  S5b 暂停 B 成功 — http=200
-  ✅ PASS  S5c B 断流后超时 TIMEOUT_INSUFFICIENT_EVIDENCE — status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=6.001
-  ✅ PASS  S5d 原因点名链路 B 的有效期/连续性中断 — [{"code": "validity_expired_before_window", "path": "B", "message": "链路 B 连续性中断：锚点通告在观察窗起点前已超过有效期（2.785s）", "gap": {"code": "validity_expired_before_window", "start_mono": 267245.600030719, "end_mono": 267248.384692716, "duration_s": 2.785, "message": "锚点通告在观察窗起点前已超过有效期"}}, {"code": "validity_tail_expired", "path": "B", "message": "链路 B 连续性中断：观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态（4.785s）", "gap": {"code": "validity_tail_expired", "start_mono": 267245.600030719, "end_mono": 267250.384692716, "duration_s": 4.785, "message": "观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态"}}] [B] 链路 B 连续性中断：锚点通告在观察窗起点前已超过有效期（2.785s） | [B] 链路
+  ✅ PASS  S5c B 断流后超时 TIMEOUT_INSUFFICIENT_EVIDENCE — status=TIMEOUT_INSUFFICIENT_EVIDENCE elapsed=6.005
+  ✅ PASS  S5d 原因点名链路 B 的有效期/连续性中断 — [{"code": "validity_tail_expired", "path": "B", "message": "链路 B 连续性中断：观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态（2.0s）", "gap": {"code": "validity_tail_expired", "start_mono": 276069.658038012, "end_mono": 276071.658038, "duration_s": 2.0, "message": "观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态"}}] 时限 W=6s（硬截止于受理后 6s）内，共回溯检查 75 个长度 D=2s 的候选窗口，没有任何一个窗口同时通过两路同域、持续有效、各自主钟不变的闸门；最接近的候选窗位于受理后 1.088s~3.088s，阻断原因：validity_tail_expired | [B] 链路 B 连续性中断：观察窗末端通告有效期已耗尽，当前链路不处于持续有效状态（2.0s）
 
 ==============================================================================
 自测结果：45 通过 / 0 失败

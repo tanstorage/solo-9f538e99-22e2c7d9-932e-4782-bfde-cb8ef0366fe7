@@ -20,7 +20,10 @@ class AcceptanceRequest(BaseModel):
         auto（默认）先用服务启动以来“已采集且延续至今”的证据即时判定；
         不满足再从本次请求起观察；
         collected：只评估当前最近 D 秒的已采集窗口，立即返回；
-        fresh：只使用本次请求之后到达的证据，在 W 内等待完整 D 秒稳定窗口。
+        fresh：只使用请求受理后、等待时限 deadline=t0+W 之前到达的新序号证据，
+        在 W 内按 poll_interval_s 轮询并回溯搜索任意一个合格的完整 D 窗；
+        判定窗可早于回报时刻，回报前断流或换主不推翻该窗结论；轮询拖过截止
+        也以原时限 W 为硬上界，不使用截止后证据。
     """
 
     stable_duration_s: float = Field(
@@ -30,7 +33,7 @@ class AcceptanceRequest(BaseModel):
     )
     wait_timeout_s: float = Field(
         20.0, gt=0.0, le=300.0,
-        description="等待时限 W（秒）：为凑出 D 秒稳定窗口最多等待的时间",
+        description="等待时限 W（秒）：从请求受理时刻起的硬截止；轮询拖过截止也按 W 封顶，不采用截止后证据",
         examples=[20.0],
     )
     mode: EvidenceMode = Field(
@@ -49,7 +52,7 @@ class AcceptanceRequest(BaseModel):
     )
     poll_interval_s: float = Field(
         0.2, gt=0.05, le=2.0,
-        description="等待期间的轮询间隔（秒）",
+        description="等待期间的轮询间隔（秒）；每轮在纪元内回溯搜索全部候选窗，达标当轮即可返回，也可在下一轮命中",
     )
 
     @model_validator(mode="after")

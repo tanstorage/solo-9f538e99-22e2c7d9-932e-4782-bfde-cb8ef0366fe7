@@ -3,6 +3,15 @@
 日期：2026-12-07。分支 `main`，交付内容为工作区新增的完整工程（初始提交
 `c35e079` 为空仓库快照，无既有代码）。本文对应任务要求的三部分：**实现、实测、待补项**。
 
+> **2026-12-07 时序修复轮（见文末“五、fresh 窗口回溯修复轮”）**：针对“两路通告刚稳定
+> 够久就断流、验收还没轮到检查即报超时”以及受理前通告混入 fresh 判定、超时边界后证据
+> 误用的问题，重写了 fresh/auto 转 fresh 的观察判定：纪元 `[t0, deadline=t0+W]` 硬边界 +
+> 全候选窗口回溯搜索 + 判定窗与纪元证据回报；新增 `scripts/timing_scenarios.py`（27 项）
+> 与 `tests/test_window_search.py`（6 个，含 40 组随机完备性对拍）。修复后全套：
+> 单元 **22/22**、时序专项 **27/27**（修复前同脚本对 HEAD 为 15/27）、端到端自测 **45/0**、
+> `demo.sh` rc=0、`demo_timing_fix.sh` 现场复现修复行为、`docker compose config` 通过
+> （沙箱无 Docker 守护进程，`up` 不可用，沿用 venv 同命令实跑验证）。
+
 ## 一、交付物核对（改动清单）
 
 ```
@@ -185,3 +194,129 @@ sample-a 发布 `8081→8081`、sample-b 发布 `8082→8081`；三个服务共�
 6. **测试覆盖**：已有 16 个单元测试 + 45 项端到端断言，但未做长时间稳定性（数小时）、
    超大突发/丢包率压测与 IPv6；序号回绕逻辑有单元测试但未做 65535 回绕的真机注入演练
    （`replay-old` 可指定 65535 配合当前序号验证）。
+
+---
+
+## 五、fresh 窗口回溯修复轮（2026-12-07，针对“稳定够久即断流却报超时”）
+
+### 5.1 缺陷复现（修复前实测，A/B 证据）
+
+用新写的 `scripts/timing_scenarios.py`（真实拉起 API 子进程 + 本脚本经真实 UDP
+按精确时间线注入标准 Announce）对 git HEAD 修复前代码运行同一套三个点名时序，
+结果 **15 通过 / 12 失败**（完整记录 `docs/timing-ab-baseline.txt`）：
+
+| 场景 | 修复前行为（实测） | 问题归类 |
+|---|---|---|
+| T1 受理前通告：请求前灌 8 条/路后静默，`fresh D=1 W=1` | 返回 `PASS_SHARED_MASTER`，elapsed=1.001，`reasons=None` | **受理前证据漏判/误判**：轮询尾窗 `[now-D,now]` 的锚点取到了 `t0` 之前的通告，`era_ready` 只校验 `w0>=t0`，未过滤事件本身 |
+| T2 轮询间达标后断流：D=1、V=0.5、`poll=1.0`、W=5，6 点/路在受理后 0.10–1.35s 发完即停 | `TIMEOUT_INSUFFICIENT_EVIDENCE`，elapsed=5.001；末轮原因 `validity_expired_before_window(2.154s)` + `validity_tail_expired(3.154s)` | **fresh 漏判**：旧循环只评轮询时刻的唯一尾窗；合格历史窗 `[受理+0.10, +1.10]` 从未被回看，下一轮尾窗已因断流/TTL 失败 |
+| T3 截止后才达标：首条在 +1.2s，D=1 窗约 +2.2s 完整，W=2 | `TIMEOUT`（elapsed=2.0）；其后 `collected` 立即 `PASS_SHARED_MASTER` | 时限方向基本正确，但超时报告的 `last_window` 来自循环后**未封顶**的 `sliding(now)`，且无纪元扫描结论，存在“超时后用更晚时刻窗口解释”的误判面 |
+
+### 5.2 修复内容（改动清单）
+
+- `app/engine.py`
+  - `evaluate_path_window` / `evaluate_window` 新增 `since_mono`、`until_mono`
+    纪元过滤：fresh 评估只看 `[t0, deadline/upper]` 内被接受的新序号事件，
+    受理前通告不能再当锚点，截止后事件不进入任何判定。
+  - 新增 `WindowSearchResult` 与 `search_qualifying_window(...)`：在纪元内枚举长度
+    恰为 D 的候选窗，候选起点由事件临界时刻完备导出（`e`、`e-D`、`e+V`、
+    `e+V-D` 加 `t0`、`upper-D`；截止终检另加 0.1s 密网格兜底），按起点升序返回
+    **第一个**两路 G1–G4 + 跨路同域全过的窗口；未命中时给出按
+    “阻断原因数→相关证据数→更晚位置”排序的最接近候选 `best_outcome`。
+  - 新增 `era_evidence_summary(...)`：纪元内每路接受计数、首/末通告相对受理时刻、
+    域/GM 集合、GM 轨迹（含切换偏移与序号）、最大相邻间隔，供超时缺口说明。
+  - `WindowOutcome.to_dict()` 增加 `window_start_mono/window_end_mono`；
+    窗口墙钟改用新增的 `store.wall_for_mono()`（进程级 monotonic→realtime 锚点），
+    修复了原先把单调钟值当 Unix 时间戳导致 `window_start_wall` 显示 1970 年的问题。
+- `app/store.py`：新增 `wall_for_mono()`（`iso_wall` 语义不变）。
+- `app/main.py`
+  - 验收接口重写观察循环：auto/collected 的历史快检保持原语义与秒回；auto 快检未过
+    或 `mode=fresh` 后，以 `t0=请求受理时刻`、`deadline=t0+W` 为硬边界，每个轮询轮次
+    都用 `upper=min(now,deadline)` 做纪元回溯搜索，命中即按该历史窗返回
+    （`poll_interval_s` 仍是检查节奏，达标当轮可返回、也可下一轮命中）；循环结束后
+    再以 `upper=deadline` + 密网格做截止终检；任何返回路径都不超过原时限。
+  - 成功报告新增顶层 `judgment_window`（窗墙钟/单调钟、相对受理的起止偏移、
+    候选数/命中序号、选择规则）；`observation` 即实际判定窗；`conclusion` 对 fresh
+    明确“窗可早于回报，断流/换主不推翻结论”。
+  - 超时报告新增 `window_search`（纪元规则、候选数、网格标记、最接近候选阻断码与
+    偏移、`era_evidence`），`last_window` 改为纪元内最接近候选（不再是循环后未封顶
+    尾窗），`reasons` 首条汇总候选检查数与阻断原因，`suggestions` 增加
+    “受理后零新序号（受理前历史不计入）”等定向提示。
+  - `mode=collected` 路径与既有报告字段保持兼容。
+- `app/schemas.py`：更新 `AcceptanceRequest`/`wait_timeout_s`/`poll_interval_s`
+  的字段说明（校验规则不变：fresh 仍要求 W≥D，违例 422；auto 下 W<D 走结构化超时
+  并保留“时限小于 D”原因）。
+- 新增 `tests/test_window_search.py`（6 个用例）：受理前证据排除、轮询间历史窗命中且
+  旧尾窗对照失败、deadline 封顶与延后命中、窗后换主不翻案、W<D 无可放置窗、
+  40 组随机时间线“候选搜索 ⇔ 0.02s 密网格暴力”存在性对拍。
+- 新增 `scripts/timing_scenarios.py`（T1–T4 共 27 项断言，写 `timing-fix-result.json`）
+  与 `scripts/demo_timing_fix.sh`（对着已启动栈的现场复现脚本）。
+- 文档：`README.md` 第 5/7 节与目录结构更新；`docs/selftest-transcript.txt`、
+  `docs/demo-verdict-summary.txt` 按本次实测刷新；新增
+  `docs/timing-fix-transcript.txt`、`docs/timing-ab-baseline.txt`、
+  `docs/demo-timing-fix-summary.txt`；`.gitignore` 忽略 `timing-fix-result.json`。
+
+### 5.3 实测结果（本沙箱真实执行，Python 3.11.2 + 锁定依赖 venv）
+
+1. 单元测试：`.venv/bin/python -m unittest discover -s tests` →
+   **Ran 22 tests … OK**（原 16 个全保留 + 新增 6 个）；`compileall app sample scripts tests` OK。
+2. 时序专项（真实子进程 + 真实 UDP）：
+   - 修复后：`.venv/bin/python scripts/timing_scenarios.py` → **27 通过 / 0 失败，rc=0**
+     （`docs/timing-fix-transcript.txt`、`timing-fix-result.json`）。
+   - 修复前 A/B：同一脚本以 `TIMING_SCENARIO_ROOT=/tmp/ptp-old-baseline`
+     （`git archive HEAD` 解出的修复前代码）运行 → **15 通过 / 12 失败，rc=1**
+     （`docs/timing-ab-baseline.txt`），失败项与 5.1 表一一对应。
+   - 关键实测数值（修复后）：T1 `TIMEOUT` elapsed=1.001、两路 `no_announce_evidence`、
+     窗口墙钟为真实 2026 时间；T2 `PASS_SHARED_MASTER` elapsed=2.001，判定窗
+     `[受理+0.097s, +1.097s]`（D=1），回报时 A 在请求 TTL=0.5s 下 `valid_now=False`、
+     回报后计数冻结 6/路；T3 `TIMEOUT` elapsed=2.001、21 个候选全不过、最接近窗末端
+     恰为 deadline(+2.0s)，随后 collected `PASS_SHARED_MASTER` elapsed=0.0；
+     T4 auto 回退 `PASS_SHARED_MASTER` source=fresh elapsed=2.002，判定窗
+     `[+0.096, +1.096]`。
+3. 端到端回归：`.venv/bin/python scripts/self_test.py`（自动拉起 API:18000 +
+   sample --both:18081、UDP 13201/13202，0.5s 周期）→ **45 通过 / 0 失败，rc=0**
+   （`docs/selftest-transcript.txt`、`selftest-result.json`）。关键场景不变：
+   S1 collected SHARED；S3 途中换主 → `PASS_DIFFERENT_MASTERS` elapsed=3.213
+   （区间 [2.5,12] 内）；S4 D=4/W=4 途中换主 → `TIMEOUT` elapsed=4.001 且点名
+   `grandmaster_changed_in_window`（GM …66:01→…66:07）；S5 暂停 B → `TIMEOUT`
+   elapsed=6.015 且点名 B 的 `validity_expired_before_window/validity_tail_expired`；
+   恢复后 auto 回归 `PASS_SHARED_MASTER`(collected)。
+4. `/docs` 演示栈（Docker 不可用时的等价实跑）：用 `.venv/bin/python` 按容器 `CMD`
+   同款命令起 `uvicorn app.main:app`（:8000，UDP 32001/32002）与
+   `python -m sample.simulator --both`（控制 :8081、源端口 32101/32102、1.0s 周期），
+   与 `docker-compose.yml` 的服务/端口/环境变量一一对应：
+   - `GET /docs` HTTP 200 且含 Swagger；`/openapi.json` 13 条路由含 `/api/acceptance`
+     与 demo 代理；`/health` 两路接收线程存活且实收计数增长；代理 `/api/demo/A/state`
+     返回样例端真实状态。
+   - `bash scripts/demo.sh http://127.0.0.1:8000` → **rc=0**：步骤4 auto D=5 历史快检
+     `PASS_SHARED_MASTER` elapsed=0.0（判定窗相对受理 [-5,0]s）；步骤7 A 换 …66:09 后
+     fresh D=5/W=20 → `PASS_DIFFERENT_MASTERS` elapsed=6.012，判定窗
+     `[受理+0.971, +5.971]`、`candidates_evaluated=5`（换主触发通告在请求前，按新规则
+     不作锚点，故用时比旧实现 5.007s 多约 1s，符合“只凭受理后新序号”）；摘录见
+     `docs/demo-verdict-summary.txt`。
+   - `bash scripts/demo_timing_fix.sh http://127.0.0.1:8000` → 现场复现 T2 类剧情：
+     `poll=2.0 D=2 W=12 V=2`，受理后 3.6s 暂停 A/B，4.001s 时返回
+     `PASS_SHARED_MASTER`，判定窗 `[+0.48, +2.48]` 早于断流/回报，
+     `candidates_evaluated=4`；输出存 `docs/demo-timing-fix-summary.txt`；脚本结尾
+     自动恢复两路。
+5. Compose 配置：`/tmp/docker-compose`（Compose v2.32.4 独立二进制，与上次交付同版）
+   `-f docker-compose.yml config --quiet` → **COMPOSE CONFIG OK**；
+   `docker compose up --no-build` 实测失败：
+   `Cannot connect to the Docker daemon at unix:///var/run/docker.sock`——
+   本沙箱无 docker/podman、无 `/var/run/docker.sock`、无 sudo、`unshare -Urn`
+   被拒（无法 rootless Docker），故未能真实构建/起容器；已用“同 Python 3.11.2、
+   同锁定依赖、同启动命令、同端口与环境变量”的 venv 实跑完成全部验证。建议在有
+   Docker 的环境执行 `docker compose up --build` 后打开 `http://localhost:8000/docs`，
+   按 README 第 3、7 节与 `scripts/demo_timing_fix.sh` 走查。
+
+### 5.4 待补事项（本轮更新）
+
+1. 仍未在真实 Docker 守护进程中 `docker compose up --build`（沙箱限制同上）；
+   Compose 配置已校验、应用与样例已按容器同款命令实跑。
+2. 候选搜索目前为每轮同步枚举（候选数随纪元事件数增长，事件环上限 500/路、
+   W≤300s）；常规周期报文下每轮毫秒级。若未来接入高突发/长 W 多并发验收，可把
+   搜索移到线程或做增量候选缓存，并对 `search_qualifying_window` 加耗时指标。
+3. 时序专项脚本当前直接注入 UDP（不经过样例控制面），与 `self_test.py` 的样例进程
+   路径互补；尚未把 T1–T4 合并进 `self_test.py` 的 45 项主断言（两套脚本均可独立
+   运行，CI 可依次执行 `unittest`、`self_test.py`、`timing_scenarios.py`）。
+4. 既有待补项不变：真实 PTP 设备/多播 320 端口接入、证据持久化与报告归档、
+   鉴权/速率限制、报文 originTimestamp 分析与长稳/压测/IPv6/65535 回绕真机演练。

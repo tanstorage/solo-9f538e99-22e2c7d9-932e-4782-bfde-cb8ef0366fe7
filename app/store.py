@@ -30,6 +30,19 @@ def iso_wall(ts: Optional[float] = None) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="milliseconds")
 
 
+# 进程启动时建立的 CLOCK_MONOTONIC -> CLOCK_REALTIME 锚点。
+# 引擎的观察窗端点是单调钟时刻（time.monotonic()），不能直接喂给 iso_wall
+# （那会把 ~270000 秒的单调值当成 1970 年的 Unix 时间戳）；用该锚点换算成真实墙钟。
+_MONO_ANCHOR = time.monotonic()
+_WALL_ANCHOR = time.time()
+
+
+def wall_for_mono(mono: float) -> str:
+    """把同一个 CLOCK_MONOTONIC 时钟下的时刻换算为 UTC ISO 墙钟字符串（毫秒）。"""
+    wall_ts = _WALL_ANCHOR + (mono - _MONO_ANCHOR)
+    return datetime.fromtimestamp(wall_ts, tz=timezone.utc).isoformat(timespec="milliseconds")
+
+
 @dataclass
 class SourceState:
     src_ip: str
