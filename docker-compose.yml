@@ -1,0 +1,140 @@
+# PTP 双链路冗余验收 —— Docker Compose 一键启动
+#
+#   docker compose up --build
+#   验收 API 文档： http://localhost:8000/docs
+#   样例 A 控制文档：http://localhost:8081/docs
+#   样例 B 控制文档：http://localhost:8082/docs
+#
+# 拓扑：
+#   sample-a ──PTPv2 Announce/udp──▶ api:32001（链路 A，宿主映射 32001/udp）
+#   sample-b ──PTPv2 Announce/udp──▶ api:32002（链路 B，宿主映射 32002/udp）
+#   api 的 /api/demo/{A,B}/* 代理到两个样例端控制面，因此只打开 :8000/docs
+#   就能完成“控制样例 + 发起验收 + 查看两路证据”的全流程演示。
+
+name: ptp-redundancy-acceptance
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ptp-acceptance-api:latest
+    container_name: ptp-accept-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000/tcp"          # FastAPI + /docs
+      - "32001:32001/udp"        # 链路 A 的 PTP Announce 实收端口（也可宿主侧发包）
+      - "32002:32002/udp"        # 链路 B
+    environment:
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      PTP_A_BIND: "0.0.0.0:32001"
+      PTP_B_BIND: "0.0.0.0:32002"
+      # 通告有效期可配置（秒）；也可运行时 PUT /api/settings 或在验收请求里临时指定
+      ANNOUNCE_VALIDITY_S: "3.0"
+      DEMO_CONTROL_A_BASE: "http://sample-a:8081"
+      DEMO_CONTROL_B_BASE: "http://sample-b:8081"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 3s
+      timeout: 5s
+      retries: 12
+      start_period: 6s
+    depends_on:
+      sample-a:
+        condition: service_healthy
+      sample-b:
+        condition: service_healthy
+
+  sample-a:
+    image: ptp-acceptance-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ptp-sample-a
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - sample.simulator
+      - --link
+      - A
+      - --target-host
+      - api
+      - --target-port
+      - "32001"
+      - --bind-host
+      - "0.0.0.0"
+      - --source-port
+      - "32101"
+      - --control-host
+      - "0.0.0.0"
+      - --control-port
+      - "8081"
+      - --interval
+      - "1.0"
+      - --domain
+      - "0"
+      # 初始两路同一台主钟，便于打开 /docs 立即看到 SHARED；可随时用接口换主
+      - --gm
+      - "00:11:22:33:44:55:66:01"
+    ports:
+      - "8081:8081/tcp"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 4s
+
+  sample-b:
+    image: ptp-acceptance-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ptp-sample-b
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - sample.simulator
+      - --link
+      - B
+      - --target-host
+      - api
+      - --target-port
+      - "32002"
+      - --bind-host
+      - "0.0.0.0"
+      - --source-port
+      - "32102"
+      - --control-host
+      - "0.0.0.0"
+      - --control-port
+      - "8081"
+      - --interval
+      - "1.0"
+      - --domain
+      - "0"
+      - --gm
+      - "00:11:22:33:44:55:66:01"
+    ports:
+      - "8082:8081/tcp"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 4s

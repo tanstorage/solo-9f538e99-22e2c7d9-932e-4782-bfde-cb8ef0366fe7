@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+tests/
+scripts/
+*.md
+.selftest-logs/
+selftest-result.json
+*.log
